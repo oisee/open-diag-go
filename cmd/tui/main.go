@@ -1089,18 +1089,82 @@ func helloFromCapture(path string) ([]byte, error) {
 	return frames[0], nil
 }
 
-// logonTemplate returns the capture's second client frame — the logon PAI a
-// real GUI sent (SES echo, ST_USER.26 counter, the changed field atoms, the
-// metrics XML) — as the shape our own logon answer is built from.
+// logonTemplate returns the logon PAI a real GUI sent — SES echo, ST_USER.26
+// counter, the changed field atoms, the metrics XML — as the shape our own
+// logon answer is built from.
+//
+// It is the second client frame *of one connection*, not the second client
+// frame of the file: a capture can hold several connections (a GUI that
+// reconnected after the trust dialog, a dropped attempt, a tap started before
+// the GUI), and the file's second client frame is then another hello. Taking
+// the file ordinal made logon fail with an opaque status-line error whenever
+// the capture had more than one connection; the first connection that answers
+// its logon screen is the one to copy.
 func logonTemplate(path string) ([]byte, error) {
-	frames, err := clientFrames(path, 2)
+	frames, err := clientFramesByConn(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(frames) < 2 {
-		return nil, fmt.Errorf("%s: no second C->S frame for a logon template", path)
+	seen := map[int]int{}
+	var fallback []byte
+	for _, f := range frames {
+		seen[f.conn]++
+		if seen[f.conn] == 2 {
+			if f.conn != 0 {
+				return f.data, nil
+			}
+			fallback = f.data
+		}
 	}
-	return frames[1], nil
+	if fallback != nil {
+		return fallback, nil
+	}
+	return nil, fmt.Errorf("%s: no connection carries a logon PAI (a client frame after its hello)", path)
+}
+
+// clientFrame is one decoded client frame and the connection it arrived on.
+type clientFrame struct {
+	conn int
+	data []byte
+}
+
+// clientFramesByConn reads every client frame of a tap capture, keeping the
+// connection id so callers can tell a hello from the answer to a screen.
+// Frames written by an older tap without a conn field land on connection 0.
+func clientFramesByConn(path string) ([]clientFrame, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	var out []clientFrame
+	for sc.Scan() {
+		var l struct {
+			Dir  string `json:"dir"`
+			Hex  string `json:"hex"`
+			Conn int    `json:"conn"`
+		}
+		if json.Unmarshal(sc.Bytes(), &l) != nil || l.Dir != "C->S" {
+			continue
+		}
+		data, err := hex.DecodeString(l.Hex)
+		if err != nil {
+			return nil, fmt.Errorf("decoding hex: %w", err)
+		}
+		if len(data) == 0 {
+			continue
+		}
+		if _, ok := diag.NIControl(data); ok {
+			continue
+		}
+		out = append(out, clientFrame{conn: l.Conn, data: data})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // clientFrames reads up to n C->S frames (NI keepalives skipped) from a tap
